@@ -27,7 +27,15 @@ void check(const char* what) {
 }
 
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
-__device__ __forceinline__ uint16_t f2h(float f) { return __half_as_ushort(__float2half_rn(f)); }
+__device__ __forceinline__ uint16_t f2h(float f) {
+    // Not __float2half_rn: in HIP 6.4 that is `static_cast<_Float16>(x)`, which returns +0 for a runtime
+    // -0.0f (the E4M3FN byte 0x80 then decodes to 0x0000 instead of 0x8000). v_cvt_f16_f32 is the
+    // hardware round-to-nearest conversion and keeps the sign; it is also what the cast compiles to for
+    // every other value, so this costs nothing.
+    uint32_t r;
+    asm("v_cvt_f16_f32 %0, %1" : "=v"(r) : "v"(f));
+    return (uint16_t) r;
+}
 __device__ __forceinline__ int kv_int_nib(unsigned n) { return (int) n - ((n & 8u) ? 16 : 0); }   // int4 sign-extend (shared with the WMMA flash int staging)
 __device__ __forceinline__ float2 u32_to_f2(uint32_t u) {
     const __half2 h2 = __halves2half2(__ushort_as_half((uint16_t) (u & 0xFFFFu)),
@@ -169,14 +177,8 @@ __device__ float bmax(float v, float* sh) {
 
 constexpr int kBlk = 256;
 
-__device__ __forceinline__ uint16_t f_to_h16(float a) {
-    // (-0.0f) must stay 0x8000: the E4M3FN byte 0x80 is a signed zero and the parity test checks it.
-    const uint32_t u = __float_as_uint(a);
-    if ((u & 0x7FFFFFFFu) == 0u) return (uint16_t) ((u >> 16) & 0x8000u);
-    return __half_as_ushort(__float2half_rn(a));
-}
 __device__ __forceinline__ uint32_t f2_to_u32(float a, float b) {
-    return (uint32_t) f_to_h16(a) | ((uint32_t) f_to_h16(b) << 16);
+    return (uint32_t) f2h(a) | ((uint32_t) f2h(b) << 16);
 }
 
 template <bool WRITE_F16, bool WRITE_F32>

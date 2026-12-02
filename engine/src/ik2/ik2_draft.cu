@@ -237,10 +237,17 @@ __global__ void f16_to_f32_kernel(const uint16_t* src, size_t n, float* dst) {
     if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
 }
 
+// Not __float2half_rn: HIP 6.4 implements it as static_cast<_Float16>, which loses the sign of -0.0f.
+__device__ __forceinline__ uint16_t draft_f2h(float f) {
+    uint32_t r;
+    asm("v_cvt_f16_f32 %0, %1" : "=v"(r) : "v"(f));
+    return (uint16_t) r;
+}
+
 __global__ void pack_f16_strided_kernel(const float* src, int m, int n_rows, int r0, uint16_t* dst) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
-    if (i < m) dst[(size_t) r * n_rows + r0 + i] = __half_as_ushort(__float2half_rn(src[(size_t) r * m + i]));
+    if (i < m) dst[(size_t) r * n_rows + r0 + i] = draft_f2h(src[(size_t) r * m + i]);
 }
 
 uint16_t* up16(Drafter* d, const std::vector<uint16_t>& v) {
