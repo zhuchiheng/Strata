@@ -28,6 +28,7 @@ param(
     [string]$TerminalDir  = '',
     [string]$WorkDir      = '',
     [int]$Ctx             = 32768,
+    [string]$Draft        = '',   # path to mtp.safetensors; empty = plain AR
     # Tokens read per prefill pass. Measured on an RX 7900 XTX at a 44,288-token prompt: 4096 -> 2,272 tok/s,
     # 7168 -> 2,518 (+10.5%). Do not raise it without checking the context: at a 640K context chunk 8192
     # collapses to ~1,435 tok/s because the bigger work buffers push the total past the VRAM budget and
@@ -128,7 +129,9 @@ $envMap = [ordered]@{
     IK2_INT4_PREFILL    = '1'
     IK2_LG_CTX          = '1024'
 }
+if ($Draft) { $Draft = $Draft.Trim().Trim("'").Trim('"') }
 $engArgs = @('--model',$Model,'--ctx',"$Ctx",'--max-context',"$Ctx",'--prefill',"$Chunk",'--gpus','1','--threads','8','--cache-gb','60','--conversation-cache-mib','8192')
+if ($Draft) { $engArgs += @('--draft', $Draft); $env:IK2_SERVE_DSPEC = '1' }
 $cfg = [ordered]@{
     exe        = $Exe
     # --max-context: serve.py reads the engine's max context from this arg (server.py:768);
