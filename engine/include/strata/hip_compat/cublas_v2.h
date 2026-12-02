@@ -1,4 +1,11 @@
 #pragma once
+// hipBLAS 2.x and later carry two APIs in one header: the deprecated enum-based
+// one and the hipDataType-based one. The engine passes CUDA_R_16BF / CUDA_R_16F
+// (hipDataType), so the V2 API is the one that matches. The macro has to be set
+// before the header is read.
+#ifndef HIPBLAS_V2
+#define HIPBLAS_V2
+#endif
 #include <hipblas/hipblas.h>
 #include <hipblas/hipblas-version.h>
 
@@ -62,6 +69,7 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define cublasHandle_t hipblasHandle_t
 #define cublasSetMathMode hipblasSetMathMode
 #define cublasSetStream hipblasSetStream
-#define cublasSetWorkspace hipblasSetWorkspace
+// rocBLAS/hipBLAS picks its own workspace; the CUDA knob is accepted and ignored.
+#define cublasSetWorkspace(handle, ptr, bytes) HIPBLAS_STATUS_SUCCESS
 #define cublasStatus_t hipblasStatus_t
 #endif
