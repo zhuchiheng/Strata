@@ -78,4 +78,112 @@ So DSpark still loses at 48K, for two reasons that are worth keeping apart:
   repetitive workload — not a 48K conversation.
 
 At 20K the same drafter measures 6.1 ms drafting and 41.7 ms verifying, i.e. the verify grows 1.8x and
-the draft 6.2x between 20K and 48K. DSpark stays a short-context lever; AR stays the default.
+the draft 6.2x between 20K and 48K. DSpark stays a short-context lever; AR stays the default.## 本机复测 (2026-12-02, HIP SDK 6.4 / clang 20)
+
+Re-measured after the int4 fixes above went in (the lane-reduction and f16 conversion bugs), so
+these numbers are from a build whose kernel parity set is 356 ok / 0 fail. 8K context, INT4 experts
++ INT4 dense + INT4 head + INT4 KV, `IK2_VERIFY_FAST=1`, one GPU, greedy.
+
+### The verify does not scale with the window width
+
+| IK2_SPEC_N | verify | ms per token | accept | tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 57.8 ms | 7.2 | 2.94 | 44.8 |
+| 4 | 50.0 ms | 12.5 | 2.94 | 50.9 |
+| 2 | 45.8 ms | 22.9 | 1.52 | 28.4 |
+
+Shrinking the window 4x cuts the verify by only 21%. There is about **40 ms of fixed cost** per
+verify regardless of B: the 48 visits are a RAW chain (attention, then MoE, then attention), and one
+visit cannot start before the previous one finishes. Only the per-token part (about 2 ms) shrinks.
+This is the "48 visit dependency chain" LIMITS names, measured as a number.
+
+### Where the accept rate is lost
+
+The CLI prints the per-position tally (`accepted drafts: 14 11 1 2 0 0 0 0` for a repetitive prompt):
+
+- positions 1 and 2 accept often (14 and 11 of 28 steps)
+- positions 3 and 4 almost never (1 and 2)
+- positions 5 to 8 never
+
+The drafter predicts the first two tokens and then diverges. The published 7.7 of 8 for table-long
+is not reproducible here with `mtp.safetensors` against the 48-visit `inkling2` export, whether the
+prompt is a table, a numbered list or repeated code. A plausible cause is that the drafter's taps
+(visits 5, 23, 41 and the final normed state) do not line up with this model file, but that is a
+hypothesis, not a measurement.
+
+### IK2_INT4_DENSE_MULTI is a real 28 % verify cut, and it costs more than it gives
+
+| | verify | accept | tok/s |
+| --- | ---: | ---: | ---: |
+| default | 57.9 ms | 1.68 | 25.5 |
+| `IK2_INT4_DENSE_MULTI=1` | **41.6 ms** | **1.12** | 22.7 |
+
+The 57.0 to 41.5 ms recorded above reproduces exactly. But the accept rate drops with it (the tally
+collapses to `37 5 0 0 0 0 0 0`): the batched INT4 GEMM changes the logits enough that the drafter's
+guesses stop matching. Net loss, which is consistent with the note that it is not bit-exact.
+
+### Against plain AR on the same build
+
+| | ms per token | tok/s |
+| --- | ---: | ---: |
+| plain AR (serve, short prompt) | 9.7 | 103.5 |
+| DSpark, B=8 | 22.3 | 44.8 |
+| DSpark, B=8, DENSE_MULTI | 36.8 | 27.2 |
+
+Speculation needs an accept rate above `step_ms / 9.7`, which is **6.8 of 8** at B=8, to break even
+with AR on this engine. Even a perfect 8 of 8 would give 8 / 65.6 ms = 122 tok/s, only 18 % above AR.
+The full table for the width sweep:
+
+```
+B=8  verify 57.8 ms  step 65.6 ms  accept 2.94  -> 44.8 tok/s   (AR 9.7 ms/token)
+B=4  verify 50.0 ms  step 57.8 ms  accept 2.94  -> 50.9 tok/s
+B=2  verify 45.8 ms  step 53.6 ms  accept 1.52  -> 28.4 tok/s
+```
+
+Conclusion for this build: DSpark is a short-context lever that needs an accept rate this drafter
+does not reach here, on an engine whose verify carries 40 ms that no window width removes. AR stays
+the default.
+
+## Can the verify cost be reduced? (2026-12-02, analysis)
+
+The verify is 8 rows through 48 visits. Its cost splits roughly as follows, taking the per-phase
+ablation in [LIMITS](XTX-7900XTX-LIMITS.md) at a 64-token prompt (experts 2.98 ms, norms 1.66,
+attention 1.40, projections 1.03, router 0.60, wo 0.47, head 0.32) and scaling the row-dependent
+phases by 8:
+
+| phase | per row | 8 rows | share of 41.6 ms |
+| --- | ---: | ---: | ---: |
+| experts (MoE) | 2.98 | 23.8 | **57 %** |
+| norms | 1.66 | 1.7 (batched) | 4 % |
+| attention | 1.40 | 1.4 | 3 % |
+| projections | 1.03 | 1.1 | 3 % |
+| router + wo + head | 1.39 | 1.5 | 4 % |
+| fixed chain, launches | 0.53 | 40 ms floor | 29 % |
+
+Two things follow, and they point in opposite directions:
+
+1. **The MoE is the only large reducible block.** The 8 rows rout to different experts, so the
+   sidecar bytes are read per routed row and 8 rows buy only a 1.2x discount. Making the rows share
+   expert reads is the one lever with more than 20 % in it. `IK2_MOE_GROUP_EXPERT=1` was measured as
+   no change at 20K and 2.9x worse at 655K, so grouping by expert as it stands is not it.
+2. **40 ms of the 41.6 is chain, not work.** It is the 48 sequential visits, and the LIMITS entry
+   records that merging graphs, submitting from host threads and flat fork/join graphs were all
+   slower or not bit-exact. Nothing in the phase table above can remove it.
+
+### The one untried path: the device batch MoE is gated on a flag the verify never sets
+
+`batch_moe_ok` (`ik2_engine.cu:4433`) requires `W.batch`. Only `batched_forward` sets it, and only
+for the multi-slot decode path, where each row is an independent slot with its own history. The
+verify is one sequence of 8 consecutive tokens that share history and positions, so it cannot use
+that path as it stands. That is why `IK2_BATCH_MOE_DEVICE=1` measured 57.0 ms with no change: the
+gate was never open.
+
+The MoE itself, unlike the conv wrappers, does not need per-row history, so a verify-only flag that
+sets just the MoE gate is conceivable. It needs the `W.i4_pf_*` prefill buffers allocated in verify
+mode and it must be checked for bit-exactness. Upside if it works: if the 23.8 ms of expert reads
+shares across the 8 rows the way the dense projections do under `IK2_INT4_DENSE_MULTI` (57.9 to
+41.6), the verify could reach roughly 25 ms, which with an accept rate of 6 would give
+6 / (25 + 8) = 181 tok/s. That is the only arithmetic here that beats AR by a wide margin.
+
+It is unstarted, not disproven. The blockers are the buffer plumbing and the bit-exactness gate,
+not a measured ceiling.
