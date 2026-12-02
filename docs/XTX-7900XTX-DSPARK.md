@@ -187,3 +187,32 @@ shares across the 8 rows the way the dense projections do under `IK2_INT4_DENSE_
 
 It is unstarted, not disproven. The blockers are the buffer plumbing and the bit-exactness gate,
 not a measured ceiling.
+
+### Tried: it is slower, so the ceiling is real (2026-12-02)
+
+The gate was opened. `batch_moe_ok` now also accepts a verify-only flag (`g_verify_moe_batch`), set
+for the duration of the speculative verify, because `W.batch` cannot be used there: it would also
+send the conv wrappers through per-row history tables a verify window does not have. All the
+`W.i4_pf_*` scratch the branch needs is already allocated at load time (prefill chunk capacity), so
+no plumbing was missing after all.
+
+| | verify | accept |
+| --- | ---: | ---: |
+| default (`IK2_VERIFY_FAST`) | 57.9 ms | 1.68 |
+| `IK2_BATCH_MOE_DEVICE=1` | **74.3 ms** | 1.62 |
+| `IK2_BATCH_MOE_DEVICE=1 IK2_BATCH_MOE_COMPACT=1` | **70.0 ms** | 1.62 |
+
+The batched MoE is 21 to 28 % slower than the per-slot path it replaces. The 8 rows do share one
+`rot_pack8` and one expert-major GEMM, but that is outweighed by what the batch path adds:
+`moe_batch_perm_kernel` sorts 8 rows over 128 experts, `int4_rot_pack8` pads to 256 rows, and the
+masked GEMM still walks a grid of E experts. The 8 rows also only share weights when they route to
+the same expert, which for 8 rows over 128 experts top-8 is rarely.
+
+It is also not bit-exact here: the token stream differs from the per-slot path past about 30 tokens
+(`122 68014 68025 220 16 13 220 6085 ...` versus `122 68014 68025 220 16 13 220 6085 ...` diverging
+later), so `int4_gemm8_moe_masked` is not row-order-identical to `int4_matvec_grouped` for this row
+count even though its own parity case passes at N=1 per expert.
+
+The change was reverted. The conclusion for the MoE block stands: **the per-slot matvec the verify
+already uses is the faster of the two available paths, and the 23.8 ms of expert reads is not
+recoverable by batching.** verify stays at 57.9 ms, and the break-even accept rate stays at 6.8 of 8.
