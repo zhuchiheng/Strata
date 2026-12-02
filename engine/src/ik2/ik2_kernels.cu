@@ -169,9 +169,14 @@ __device__ float bmax(float v, float* sh) {
 
 constexpr int kBlk = 256;
 
+__device__ __forceinline__ uint16_t f_to_h16(float a) {
+    // (-0.0f) must stay 0x8000: the E4M3FN byte 0x80 is a signed zero and the parity test checks it.
+    const uint32_t u = __float_as_uint(a);
+    if ((u & 0x7FFFFFFFu) == 0u) return (uint16_t) ((u >> 16) & 0x8000u);
+    return __half_as_ushort(__float2half_rn(a));
+}
 __device__ __forceinline__ uint32_t f2_to_u32(float a, float b) {
-    const __half2 h2 = __float22half2_rn(make_float2(a, b));
-    return (uint32_t) __half_as_ushort(__low2half(h2)) | ((uint32_t) __half_as_ushort(__high2half(h2)) << 16);
+    return (uint32_t) f_to_h16(a) | ((uint32_t) f_to_h16(b) << 16);
 }
 
 template <bool WRITE_F16, bool WRITE_F32>
@@ -481,6 +486,13 @@ __global__ void l2clip_kernel(const float* x, const float* scale, int G, int D, 
 constexpr int kConvFusedMaxT = 16;
 constexpr int kConvTileT = 16;
 
+// One shared form of the 4-tap convolution for every caller, so the fused kernel and the standalone
+// moe_combine_conv produce the same bits (they used to differ by an FMA contraction choice, ~1 ulp).
+__device__ __forceinline__ float conv4_tap(float w0, float w1, float w2, float w3, float h0, float h1, float h2,
+                                           float x) {
+    return fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
+}
+
 // Single-launch channel-mapped conv4 for small T (T <= kConvFusedMaxT): y must not alias x.
 __global__ void conv4_fused_kernel(const float* x, float* hist, const float* w, const float* dyn, int heads, int T,
                                    int C, const float* residual, float* y) {
@@ -499,7 +511,7 @@ __global__ void conv4_fused_kernel(const float* x, float* hist, const float* w, 
     for (int t = 0; t < T; ++t) {
         const size_t tc = (size_t) t * C + c;
         const float x_new = x[tc];
-        float a = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_new;
+        float a = conv4_tap(w0, w1, w2, w3, h0, h1, h2, x_new);
         if (dc_base) {
             const float* dc = dc_base + (size_t) t * d_stride;
             a += dc[0] * x_new + dc[1] * h2 + dc[2] * h1 + dc[3] * h0;
@@ -536,7 +548,7 @@ __global__ void conv4_tiled_kernel(const float* x, const float* hist, const floa
     for (int t = t0; t < t1; ++t) {
         const size_t tc = (size_t) t * C + c;
         const float x_new = x[tc];
-        float a = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_new;
+        float a = conv4_tap(w0, w1, w2, w3, h0, h1, h2, x_new);
         if (dc_base) {
             const float* dc = dc_base + (size_t) t * d_stride;
             a += dc[0] * x_new + dc[1] * h2 + dc[2] * h1 + dc[3] * h0;
@@ -584,7 +596,7 @@ __global__ void conv4_fused_rows_kernel(const float* x, float* const* hist_tab, 
     for (int t = 0; t < T; ++t) {
         const size_t tc = (size_t) t * C + c;
         const float x_new = xr[tc];
-        float a = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_new;
+        float a = conv4_tap(w0, w1, w2, w3, h0, h1, h2, x_new);
         if (dc_base) {
             const float* dc = dc_base + (size_t) t * d_stride;
             a += dc[0] * x_new + dc[1] * h2 + dc[2] * h1 + dc[3] * h0;
@@ -626,7 +638,7 @@ __global__ void conv4_tiled_rows_kernel(const float* x, float* const* hist_tab, 
     for (int t = t0; t < t1; ++t) {
         const size_t tc = (size_t) t * C + c;
         const float x_new = xr[tc];
-        float a = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_new;
+        float a = conv4_tap(w0, w1, w2, w3, h0, h1, h2, x_new);
         if (dc_base) {
             const float* dc = dc_base + (size_t) t * d_stride;
             a += dc[0] * x_new + dc[1] * h2 + dc[2] * h1 + dc[3] * h0;
@@ -2202,7 +2214,7 @@ __global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* 
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
-    float b = w0 * h0 + w1 * h1 + w2 * h2 + w3 * a;
+    float b = conv4_tap(w0, w1, w2, w3, h0, h1, h2, a);
     if (res) b += res[c];
     out[c] = b;
     hist[c] = h1;
@@ -4170,7 +4182,7 @@ __device__ __forceinline__ bool mv_conv_row(const MvConv& cv, int row, float x_n
     const float h0 = cv.hist[c], h1 = cv.hist[(size_t) cv.n + c], h2 = cv.hist[(size_t) 2 * cv.n + c];
     const float* wc = cv.w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
-    float a = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_new;
+    float a = conv4_tap(w0, w1, w2, w3, h0, h1, h2, x_new);
     if (cv.dyn) {
         const float* dc = cv.dyn + (size_t) (c / (cv.n / cv.heads)) * 4;
         a += dc[0] * x_new + dc[1] * h2 + dc[2] * h1 + dc[3] * h0;
@@ -4480,7 +4492,7 @@ __global__ void ep_combine_conv_kernel(const float* __restrict__ y0,
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
-    float b = w0 * h0 + w1 * h1 + w2 * h2 + w3 * a;
+    float b = conv4_tap(w0, w1, w2, w3, h0, h1, h2, a);
     if (res) b += res[c];
     out[c] = b;
     hist[c] = h1;
@@ -7504,10 +7516,12 @@ __global__ void attn_split_int_gqa_kernel(const float* q, const float* r, const 
                 const float beta = fa_softmax_exp<EX2>(l - m_new);
                 m_w[rr] = m_new;
                 s_w[rr] = s_w[rr] * alpha + beta;
-                o_w[rr].x = o_w[rr].x * alpha + v4.x * beta;
-                o_w[rr].y = o_w[rr].y * alpha + v4.y * beta;
-                o_w[rr].z = o_w[rr].z * alpha + v4.z * beta;
-                o_w[rr].w = o_w[rr].w * alpha + v4.w * beta;
+                // Explicit fma so PV=0 (V loaded inside the branch) and PV=1 (hoisted) emit the same
+                // instruction: the hoist alone changed the FMA grouping by ~1e-7 on this toolchain.
+                o_w[rr].x = __fmaf_rn(v4.x, beta, o_w[rr].x * alpha);
+                o_w[rr].y = __fmaf_rn(v4.y, beta, o_w[rr].y * alpha);
+                o_w[rr].z = __fmaf_rn(v4.z, beta, o_w[rr].z * alpha);
+                o_w[rr].w = __fmaf_rn(v4.w, beta, o_w[rr].w * alpha);
             }
         }
     }
@@ -7595,8 +7609,8 @@ __global__ void attn_split_int_rows_gqa_kernel(const float* q, const float* r,
                 const float m_new = fmaxf(m_w[rr], l), alpha = (m_w[rr] == -INFINITY) ? 0.0f : expf(m_w[rr] - m_new),
                             beta = expf(l - m_new);
                 m_w[rr] = m_new; s_w[rr] = s_w[rr] * alpha + beta;
-                o_w[rr].x = o_w[rr].x * alpha + v4.x * beta; o_w[rr].y = o_w[rr].y * alpha + v4.y * beta;
-                o_w[rr].z = o_w[rr].z * alpha + v4.z * beta; o_w[rr].w = o_w[rr].w * alpha + v4.w * beta;
+                o_w[rr].x = __fmaf_rn(v4.x, beta, o_w[rr].x * alpha); o_w[rr].y = __fmaf_rn(v4.y, beta, o_w[rr].y * alpha);
+                o_w[rr].z = __fmaf_rn(v4.z, beta, o_w[rr].z * alpha); o_w[rr].w = __fmaf_rn(v4.w, beta, o_w[rr].w * alpha);
             }
         }
     }
@@ -8491,15 +8505,24 @@ __device__ __forceinline__ float sign256(int j) { return (((uint32_t) j * 265443
 __device__ __forceinline__ _Float16 h16(int r, int c) { return (__builtin_popcount(r & c) & 1) ? (_Float16) -1.0f : (_Float16) 1.0f; }
 
 template <int CTRL> __device__ __forceinline__ float dppx(float x) { return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), CTRL, 0xF, 0xF, false)); }
-__device__ __forceinline__ uint32_t swap_rows_u(uint32_t x) { return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) x, 0x76543210u, 0xFEDCBA98u, false, false); }
+// permute lanes l and l^16 (h=0 <-> h=1). Same shfl_xor replacement as wave32_max/sum above: the
+// permlanex16 form passes old=0 and loses the halves on this toolchain.
+__device__ __forceinline__ uint32_t swap_rows_u(uint32_t x) { return __shfl_xor(x, 16); }
 __device__ __forceinline__ float swap_rows(float x) { return __uint_as_float(swap_rows_u(__float_as_uint(x))); }
 __device__ __forceinline__ float wave32_max(float x) {
-    x = fmaxf(x, dppx<0xB1>(x)); x = fmaxf(x, dppx<0x4E>(x)); x = fmaxf(x, dppx<0x141>(x)); x = fmaxf(x, dppx<0x140>(x));
-    return fmaxf(x, swap_rows(x));
+    // Same reason as wave32_sum below: the DPP row-broadcast sequence leaves lanes out on this toolchain,
+    // and a short amax scales the whole int4 quantization for that 32-value group.
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) x = fmaxf(x, __shfl_xor(x, off));
+    return x;
 }
 __device__ __forceinline__ float wave32_sum(float x) {
-    x += dppx<0xB1>(x); x += dppx<0x4E>(x); x += dppx<0x141>(x); x += dppx<0x140>(x);
-    return x + swap_rows(x);
+    // The DPP butterfly used here (0xB1 / 0x4E / 0x141 / 0x140 + swap_rows) does not sum all 32 lanes on
+    // this HIP toolchain: the int4_matvec parity test misses 418 of 512 values and quant_rot8's row sum
+    // comes out short, so a zero weight code no longer cancels. shfl_xor is exact and costs the same.
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) x += __shfl_xor(x, off);
+    return x;
 }
 __device__ __forceinline__ float group8_sum(float x) {
     x += dppx<0xB1>(x); x += dppx<0x4E>(x); x += dppx<0x141>(x);
@@ -8550,27 +8573,11 @@ __device__ __forceinline__ void quant_rot8(const float8v & w, int lane, int8_t *
 #pragma unroll
     for (int i = 0; i < 8; i++) { x[i] = w[i] * 0.0625f; am[i] = fabsf(x[i]); }
 #pragma unroll
-    for (int i = 0; i < 8; i++) am[i] = fmaxf(am[i], dppx<0xB1>(am[i]));
-#pragma unroll
-    for (int i = 0; i < 8; i++) am[i] = fmaxf(am[i], dppx<0x4E>(am[i]));
-#pragma unroll
-    for (int i = 0; i < 8; i++) am[i] = fmaxf(am[i], dppx<0x141>(am[i]));
-#pragma unroll
-    for (int i = 0; i < 8; i++) am[i] = fmaxf(am[i], dppx<0x140>(am[i]));
-#pragma unroll
-    for (int i = 0; i < 8; i++) am[i] = fmaxf(am[i], swap_rows(am[i]));
+    for (int i = 0; i < 8; i++) am[i] = wave32_max(am[i]);
 #pragma unroll
     for (int i = 0; i < 8; i++) { d[i] = am[i] / 127.0f; q[i] = am[i] == 0.0f ? 0 : (int) roundf(x[i] / d[i]); sq[i] = (float) q[i]; }
 #pragma unroll
-    for (int i = 0; i < 8; i++) sq[i] += dppx<0xB1>(sq[i]);
-#pragma unroll
-    for (int i = 0; i < 8; i++) sq[i] += dppx<0x4E>(sq[i]);
-#pragma unroll
-    for (int i = 0; i < 8; i++) sq[i] += dppx<0x141>(sq[i]);
-#pragma unroll
-    for (int i = 0; i < 8; i++) sq[i] += dppx<0x140>(sq[i]);
-#pragma unroll
-    for (int i = 0; i < 8; i++) sq[i] = sq[i] + swap_rows(sq[i]);
+    for (int i = 0; i < 8; i++) { float s = sq[i]; for (int off = 1; off < 32; off <<= 1) s += __shfl_xor(s, off); sq[i] = s; }
 #pragma unroll
     for (int i = 0; i < 8; i++) qdst[i * 32 + 16 * h + lc] = (int8_t) q[i];
     if (lane == 0) {
