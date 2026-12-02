@@ -997,13 +997,14 @@ void mv1(const Mat& m, const float* x, float* y) {
 }
 // ... with up to two short convs on its rows: the planar Q8 product has them as its epilogue (a launch less each;
 // those rows of y are then not written), any other matrix gets the product and then the convs
-void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::MvConv& c1 = k::MvConv{}) {
+void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::MvConv& c1 = k::MvConv{},
+          const k::MvAlt& a0 = k::MvAlt{}, const k::MvAlt& a1 = k::MvAlt{}) {
     if (m.i4Wp && !m.i4_head_only && !m.i4_row_slice) {   // IK2_INT4_DENSE: same fused conv epilogue as the planar Q8 path, over the int4 product
-        k::int4_dense_rot(m.i4Wp, m.i4Wh, m.i4WS, m.N, m.K, x, y, c0, c1, 1.f / (1 << k::kInt4Sh8), g_s);
+        k::int4_dense_rot(m.i4Wp, m.i4Wh, m.i4WS, m.N, m.K, x, y, c0, c1, 1.f / (1 << k::kInt4Sh8), g_s, a0, a1);
         return;
     }
     if (m.q8) {
-        k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, x, y, c0, c1, g_s);
+        k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, x, y, c0, c1, g_s, a0, a1);
         return;
     }
     k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
@@ -3566,10 +3567,12 @@ void one_token_launches(Model& M, Work& W, OutMode out_mode, bool kstep = false,
                     // (a sliding layer: q/k/v/r/gate share the normed input W.h; the rms rides the product launch)
                     k::mv_q8p_rms_alt(m.q8, m.q8d, m.N, m.K, W.h, nw[0], c.eps, W.qkv,
                                       k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
-                                      k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv}, g_s);
+                                      k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv}, g_s,
+                                      k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD});
                 } else {
                     mv1c(m, W.xq, W.qkv, k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
-                         k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv});
+                         k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv},
+                         k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD});
                 }
             } else if (m.i4Wp) {   // IK2_INT4_DENSE: same one launch, the int4 product with the k/v inputs by tile
                 k::int4_dense_rot(m.i4Wp, m.i4Wh, m.i4WS, m.N, m.K, W.xq, W.qkv,
@@ -6408,6 +6411,7 @@ int run(int argc, char** argv) {
                 return got == n;
             };
             auto attach = [&](Mat& m, const char* role, int N, int K) {
+                if (getenv("IK2_IDR_ONLY") && std::string(role) != getenv("IK2_IDR_ONLY")) return;   // A/B bisect
                 if (m.N != N || m.K != K || N % 16 || K % 256 || (K / 256 != 9 && K / 256 != 12)) {
                     std::printf("INT4-DENSE: L%d %s shape %dx%d unsupported, Q8 fallback\n", l, role, m.N, m.K);
                     return;
@@ -7186,7 +7190,10 @@ int run(int argc, char** argv) {
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
-        bool all = !EC.pools.empty(), raw = blocks(M.out_w);
+        // IK2_INT4_HEAD_DECODE frees the head's Q8 blocks, so its INT4 sidecar is its only weight copy: count it
+        // as the head being present, or a Q8 dense path (IK2_INT4_DENSE=0) fails this test and loses the resident
+        // path even though every weight it needs is loaded. (That is the 16 tok/s cliff.)
+        bool all = !EC.pools.empty(), raw = blocks(M.out_w) || M.out_w.i4Wp != nullptr;
         if (g_int4_experts) {   // only the l>=20 Q8_0 layers need the cache; l<20 live in i4_* buffers
             std::vector<bool> need(EC.pools.size(), false);
             for (int l = g_int4_layers; l < c.n_layer; ++l) need[EC.layer_pool[l]] = true;
